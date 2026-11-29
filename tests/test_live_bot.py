@@ -140,3 +140,60 @@ async def test_live_bot_scan_symbol_pipeline():
     await bot.scan_symbol("BTC/USDT:USDT")
 
 
+@pytest.mark.asyncio
+async def test_strict_htf_bias_filtering():
+    from unittest.mock import MagicMock
+    from src.bot.live_bot import LiveTradingBot
+    from src.strategies.models import TradeSignal, SignalDirection, SignalState, EntryMethod, ScoreBreakdown, SignalCategory
+
+    bot = LiveTradingBot()
+    bot.strict_htf_bias = True
+
+    # Dummy qualified signal
+    score = ScoreBreakdown(total_score=80.0, category=SignalCategory.STRONG)
+    long_signal = TradeSignal(
+        id="TEST-LONG", strategy_name="Trend Pullback Sweep", symbol="BTC/USDT:USDT",
+        timeframe="15m", direction=SignalDirection.LONG, state=SignalState.CONFIRMED,
+        timestamp=1700000000000, datetime="", current_price=60000.0, score=score,
+        entry_method=EntryMethod.LIMIT_SWEPT_LEVEL, proposed_entry=60000.0,
+        stop_loss=59800.0, tp1=60200.0, tp2=60400.0, tp3=60600.0,
+        risk_reward_tp2=2.0, atr=100.0, position_size_usd=15.0, contracts=0.0002
+    )
+
+    bot.coordinator.evaluate_bundle = MagicMock(return_value=[long_signal])
+    bot.event_engine.analyze_candle = MagicMock(return_value=MagicMock())
+    bot.weex_exec.execute_signal = MagicMock()
+    
+    from src.core.models import Candle, DataQualityStatus
+    test_candles = [
+        Candle(
+            symbol="BTC/USDT:USDT", exchange="weex", timeframe="15m",
+            timestamp=1700000000000 + i * 900000, datetime="",
+            open=60000.0, high=60050.0, low=59950.0, close=60000.0,
+            volume=10.0, is_closed=True, quality_status=DataQualityStatus.VALID
+        )
+        for i in range(40)
+    ]
+    bot.weex_data.fetch_ohlcv = MagicMock(return_value=test_candles)
+
+    # 1. 1H is BEARISH -> Long setup MUST be blocked!
+    bot.calculate_htf_trend = MagicMock(return_value="BEARISH")
+    await bot.scan_symbol("BTC/USDT:USDT")
+    assert "BTC/USDT:USDT" not in bot.active_positions
+    bot.weex_exec.execute_signal.assert_not_called()
+
+    # 2. 1H is NEUTRAL -> Long setup MUST be blocked!
+    bot.calculate_htf_trend = MagicMock(return_value="NEUTRAL")
+    await bot.scan_symbol("BTC/USDT:USDT")
+    assert "BTC/USDT:USDT" not in bot.active_positions
+    bot.weex_exec.execute_signal.assert_not_called()
+
+    # 3. 1H is BULLISH -> Long setup is allowed to execute!
+    bot.calculate_htf_trend = MagicMock(return_value="BULLISH")
+    bot.weex_exec.execute_signal.return_value = {"status": "EXECUTED", "order_id": "123", "filled_price": 60000.0}
+    bot.telegram.send_message = MagicMock(return_value=True)
+    await bot.scan_symbol("BTC/USDT:USDT")
+    assert "BTC/USDT:USDT" in bot.active_positions
+    bot.weex_exec.execute_signal.assert_called_once()
+
+

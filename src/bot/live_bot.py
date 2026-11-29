@@ -120,6 +120,7 @@ class LiveTradingBot:
         # Active Positions State: symbol -> ActiveLivePosition
         self.active_positions: Dict[str, ActiveLivePosition] = {}
         self.market_metadata: Dict[str, Any] = {}
+        self.strict_htf_bias: bool = os.getenv("STRICT_HTF_BIAS", "true").lower() in ["true", "1", "yes"]
 
     async def initialize(self):
         """Loads exchange market limits and checks credentials."""
@@ -145,9 +146,11 @@ class LiveTradingBot:
 
         # Telegram startup greeting
         mode_str = "LIVE REAL-MONEY" if self.weex_exec.check_authorization() else "PAPER / DRY-RUN"
+        bias_str = "STRICT (Trade ONLY with 1H Trend)" if self.strict_htf_bias else "FLEXIBLE"
         msg = (
             f"🤖 <b>WEEX BOT ONLINE</b>\n"
             f"• <b>Mode:</b> <code>{mode_str}</code>\n"
+            f"• <b>Bias Filter:</b> <code>{bias_str}</code>\n"
             f"• <b>Margin/Trade:</b> <code>${self.risk_governor.trade_margin_usd:,.2f}</code>\n"
             f"• <b>Max Positions:</b> <code>{self.risk_governor.max_open_positions}</code>\n"
             f"• <b>Leverage:</b> <code>{self.risk_governor.default_leverage}x</code>\n"
@@ -206,7 +209,8 @@ class LiveTradingBot:
             current_price = current_candle.close
 
             # Compute HTF Trend
-            htf_trend = await self.calculate_htf_trend(symbol)
+            htf_res = self.calculate_htf_trend(symbol)
+            htf_trend = await htf_res if asyncio.iscoroutine(htf_res) else htf_res
             htf_aligned = (htf_trend != "NEUTRAL")
 
             # Detect Events & Evaluate Strategies
@@ -235,6 +239,21 @@ class LiveTradingBot:
             best_signal = max(signals, key=lambda s: s.score.total_score)
             if best_signal.score.total_score < 65.0:
                 return
+
+            # HARD BIAS GATE: Strict trend alignment (Longs ONLY in Bullish 1H, Shorts ONLY in Bearish 1H)
+            if self.strict_htf_bias:
+                if best_signal.direction == SignalDirection.LONG and htf_trend != "BULLISH":
+                    logger.info(
+                        f"🚫 [BIAS BLOCKED] Discarded LONG setup for {symbol}: "
+                        f"1H HTF trend is {htf_trend} (STRICT mode requires BULLISH)."
+                    )
+                    return
+                if best_signal.direction == SignalDirection.SHORT and htf_trend != "BEARISH":
+                    logger.info(
+                        f"🚫 [BIAS BLOCKED] Discarded SHORT setup for {symbol}: "
+                        f"1H HTF trend is {htf_trend} (STRICT mode requires BEARISH)."
+                    )
+                    return
 
             # Sizing via De Minimis Risk Governor
             meta = self.market_metadata.get(symbol)
