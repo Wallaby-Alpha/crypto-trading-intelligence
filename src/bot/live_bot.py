@@ -333,16 +333,23 @@ class LiveTradingBot:
         if self.weex_exec.check_authorization() and self.active_positions:
             try:
                 open_exch = await asyncio.to_thread(self.weex_exec.get_open_positions)
-                for sym, pos in list(self.active_positions.items()):
-                    if sym not in open_exch:
-                        logger.info(f"🏁 Exchange position for {sym} was closed on WEEX. Purging resting orders...")
-                        symbols_to_remove.append(sym)
-                        await asyncio.to_thread(self.weex_exec.cancel_symbol_orders, sym)
-                        await self.telegram.send_message(
-                            f"🏁 <b>EXCHANGE POSITION CLOSED</b>\n"
-                            f"• Asset: <code>{sym}</code> {pos.direction.value}\n"
-                            f"• Position exited on WEEX. All resting orders & triggers purged. 🧹"
-                        )
+                if open_exch is not None:
+                    now = time.time()
+                    for sym, pos in list(self.active_positions.items()):
+                        clean_sym = sym.split(":")[0] if ":" in sym else sym
+                        raw_sym = clean_sym.replace("/", "")
+                        is_on_exchange = (sym in open_exch or clean_sym in open_exch or raw_sym in open_exch)
+                        if not is_on_exchange:
+                            pos_age = now - getattr(pos, 'entry_time', 0.0)
+                            if pos_age > 30.0:
+                                logger.info(f"🏁 Exchange position for {sym} was closed on WEEX (age {pos_age:.1f}s). Purging resting orders...")
+                                symbols_to_remove.append(sym)
+                                await asyncio.to_thread(self.weex_exec.cancel_symbol_orders, sym)
+                                await self.telegram.send_message(
+                                    f"🏁 <b>EXCHANGE POSITION CLOSED</b>\n"
+                                    f"• Asset: <code>{sym}</code> {pos.direction.value}\n"
+                                    f"• Position exited on WEEX. All resting orders & triggers purged. 🧹"
+                                )
             except Exception as e:
                 logger.debug(f"Position sync check note: {e}")
 

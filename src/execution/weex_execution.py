@@ -107,66 +107,65 @@ class WeexExecutionAdapter:
             except Exception as e:
                 logger.warning(f"Note on leverage/margin configuration for {symbol}: {e}")
 
-            # 2. Submit Market Entry with Native Attached TP & SL
+            # 2. Submit Market Entry Order
             logger.info(
-                f"Submitting LIVE {side.upper()} order for {contracts} {symbol} "
-                f"with native SL: ${signal.stop_loss:,.4f} and native TP: ${tp_target:,.4f}..."
+                f"Submitting LIVE {side.upper()} market entry for {contracts} {symbol} "
+                f"(SL: ${signal.stop_loss:,.4f} | TP: ${tp_target:,.4f})..."
             )
-            entry_order = None
-            try:
-                # Primary method: attached native TP/SL on the market entry
-                entry_order = self.client.create_order_with_take_profit_and_stop_loss(
-                    symbol=symbol,
-                    type='market',
-                    side=side,
-                    amount=contracts,
-                    takeProfit=tp_target,
-                    stopLoss=signal.stop_loss
-                )
-                logger.info(f"✅ Market order placed with attached native TP/SL: {entry_order.get('id')}")
-            except Exception as e:
-                logger.warning(f"Attached TP/SL entry order fallback ({e}), placing market order directly...")
-                entry_order = self.client.create_order(
-                    symbol=symbol,
-                    type='market',
-                    side=side,
-                    amount=contracts
-                )
-
+            entry_order = self.client.create_order(
+                symbol=symbol,
+                type='market',
+                side=side,
+                amount=contracts
+            )
             filled_price = float(entry_order.get('average') or entry_order.get('price') or signal.proposed_entry)
             order_id = entry_order.get('id')
+            logger.info(f"✅ Market entry filled for {contracts} {symbol} at ${filled_price:,.4f} (ID: {order_id})")
 
-            # 3. Native Stop Loss & Take Profit Standalone Verification / Fallback
+            # 3. Native Stop Loss & Take Profit (Algo Orders with reduceOnly: True)
             sl_order_id = None
             tp_order_id = None
 
             # Standalone Native Stop Loss (Algo Order)
-            try:
-                sl_order = self.client.create_stop_loss_order(
-                    symbol=symbol,
-                    type='market',
-                    side=sl_side,
-                    amount=contracts,
-                    stopLossPrice=signal.stop_loss
-                )
-                sl_order_id = sl_order.get('id')
-                logger.info(f"✅ Native Exchange Stop Loss active at ${signal.stop_loss:,.4f} (ID: {sl_order_id})")
-            except Exception as e:
-                logger.info(f"Note on standalone SL placement: {e}")
+            for attempt in range(2):
+                try:
+                    sl_order = self.client.create_stop_loss_order(
+                        symbol=symbol,
+                        type='market',
+                        side=sl_side,
+                        amount=contracts,
+                        stopLossPrice=signal.stop_loss,
+                        params={'reduceOnly': True}
+                    )
+                    sl_order_id = sl_order.get('id')
+                    logger.info(f"✅ Native Exchange Stop Loss active at ${signal.stop_loss:,.4f} (ID: {sl_order_id})")
+                    break
+                except Exception as e:
+                    logger.warning(f"Native SL placement attempt {attempt + 1} failed for {symbol}: {e}")
+                    time.sleep(0.3)
 
             # Standalone Native Take Profit (Algo Order)
-            try:
-                tp_order = self.client.create_take_profit_order(
-                    symbol=symbol,
-                    type='market',
-                    side=sl_side,
-                    amount=contracts,
-                    takeProfitPrice=tp_target
-                )
-                tp_order_id = tp_order.get('id')
-                logger.info(f"✅ Native Exchange Take Profit active at ${tp_target:,.4f} (ID: {tp_order_id})")
-            except Exception as e:
-                logger.info(f"Note on standalone TP placement: {e}")
+            for attempt in range(2):
+                try:
+                    tp_order = self.client.create_take_profit_order(
+                        symbol=symbol,
+                        type='market',
+                        side=sl_side,
+                        amount=contracts,
+                        takeProfitPrice=tp_target,
+                        params={'reduceOnly': True}
+                    )
+                    tp_order_id = tp_order.get('id')
+                    logger.info(f"✅ Native Exchange Take Profit active at ${tp_target:,.4f} (ID: {tp_order_id})")
+                    break
+                except Exception as e:
+                    logger.warning(f"Native TP placement attempt {attempt + 1} failed for {symbol}: {e}")
+                    time.sleep(0.3)
+
+            if not sl_order_id:
+                logger.error(f"⚠️ CRITICAL: Position opened for {symbol} but Native Stop Loss failed to register on exchange!")
+            if not tp_order_id:
+                logger.warning(f"⚠️ Note: Position opened for {symbol} but Native Take Profit failed to register on exchange.")
 
             return {
                 "status": "EXECUTED",
@@ -210,10 +209,11 @@ class WeexExecutionAdapter:
 
         return results
 
-    def get_open_positions(self) -> Dict[str, float]:
+    def get_open_positions(self) -> Optional[Dict[str, float]]:
         """
         Fetches currently open contract positions on WEEX.
-        Returns: {symbol: abs_contracts}
+        Returns: {symbol: abs_contracts} or None if fetch failed.
+        Normalizes both unified and raw symbol formats.
         """
         if not self.live_trading_enabled or not self.client:
             return {}
@@ -223,12 +223,19 @@ class WeexExecutionAdapter:
             for pos in positions:
                 sym = pos.get('symbol')
                 size = float(pos.get('contracts') or pos.get('size') or 0.0)
-                if size > 0 and sym:
-                    active[sym] = size
+                if abs(size) > 0 and sym:
+                    active[sym] = abs(size)
+                    clean_sym = sym.split(":")[0] if ":" in sym else sym
+                    active[clean_sym] = abs(size)
+                    raw_sym = clean_sym.replace("/", "")
+                    active[raw_sym] = abs(size)
+                    info = pos.get('info') or {}
+                    if info.get('symbol'):
+                        active[str(info.get('symbol'))] = abs(size)
             return active
         except Exception as e:
             logger.warning(f"Error fetching open positions from WEEX: {e}")
-            return {}
+            return None
 
     def update_stop_loss(
         self,
@@ -252,13 +259,14 @@ class WeexExecutionAdapter:
             except Exception as ce:
                 logger.debug(f"Cancel previous trigger orders note: {ce}")
 
-            # 2. Place new exchange stop loss at new_stop_price
+            # 2. Place new exchange stop loss at new_stop_price with reduceOnly: True
             sl_order = self.client.create_stop_loss_order(
                 symbol=symbol,
                 type='market',
                 side=sl_side,
                 amount=contracts,
-                stopLossPrice=new_stop_price
+                stopLossPrice=new_stop_price,
+                params={'reduceOnly': True}
             )
             logger.info(f"🛡️ Trailed native exchange stop loss for {symbol} to ${new_stop_price:,.4f} (ID: {sl_order.get('id')})")
             return {"status": "SUCCESS", "sl_order_id": sl_order.get('id')}

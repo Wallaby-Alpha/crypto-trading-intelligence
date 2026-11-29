@@ -123,3 +123,25 @@ def test_weex_execution_adapter_safety_mode(sample_long_signal):
     positions = adapter.get_open_positions()
     assert positions == {}
 
+
+def test_weex_open_positions_normalization():
+    from unittest.mock import MagicMock
+    adapter = WeexExecutionAdapter()
+    adapter.live_trading_enabled = True
+    adapter.client = MagicMock()
+    adapter.client.fetch_positions.return_value = [
+        {"symbol": "BTC/USDT:USDT", "contracts": -2.0, "info": {"symbol": "BTCUSDT"}},
+        {"symbol": "ETH/USDT:USDT", "contracts": 1.5, "info": {"symbol": "ETHUSDT"}}
+    ]
+
+    open_pos = adapter.get_open_positions()
+    assert open_pos is not None
+    # Verify negative contracts (shorts) are recognized
+    assert open_pos["BTC/USDT:USDT"] == 2.0
+    assert open_pos["BTC/USDT"] == 2.0
+    assert open_pos["BTCUSDT"] == 2.0
+    # Verify longs are recognized
+    assert open_pos["ETH/USDT:USDT"] == 1.5
+    assert open_pos["ETHUSDT"] == 1.5
+
+
