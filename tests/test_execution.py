@@ -115,3 +115,11 @@ def test_weex_execution_adapter_safety_mode(sample_long_signal):
     close_res = adapter.close_position("BTC/USDT:USDT", 0.0005, sample_long_signal.direction)
     assert close_res["status"] == "SIMULATED_SUCCESS"
 
+    # cancel_symbol_orders operates safely in simulation mode
+    cancel_res = adapter.cancel_symbol_orders("BTC/USDT:USDT")
+    assert cancel_res["status"] == "SIMULATED_SUCCESS"
+
+    # get_open_positions returns empty dict in simulation mode
+    positions = adapter.get_open_positions()
+    assert positions == {}
+

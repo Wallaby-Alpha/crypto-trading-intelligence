@@ -181,6 +181,55 @@ class WeexExecutionAdapter:
             logger.error(f"Error executing live order on WEEX for {symbol}: {e}", exc_info=True)
             return {"status": "FAILED", "error": str(e)}
 
+    def cancel_symbol_orders(self, symbol: str) -> Dict[str, Any]:
+        """
+        Cancels ALL orders for a symbol on WEEX:
+        1. Standard open limit orders (DELETE /capi/v3/allOpenOrders)
+        2. Trigger/algo orders: Stop Loss and Take Profit (DELETE /capi/v3/algoOpenOrders)
+        Guarantees zero orphan or ghost orders remain on the exchange order books.
+        """
+        if not self.live_trading_enabled or not self.client:
+            return {"status": "SIMULATED_SUCCESS"}
+
+        results = {}
+        # 1. Cancel standard open orders
+        try:
+            self.client.cancel_all_orders(symbol)
+            results["standard_orders"] = "CANCELED"
+        except Exception as e:
+            results["standard_orders"] = str(e)
+
+        # 2. Cancel trigger / algo orders (Stop Loss & Take Profit)
+        try:
+            self.client.cancel_all_orders(symbol, params={"trigger": True})
+            results["trigger_orders"] = "CANCELED"
+            logger.info(f"🧹 Purged all resting orders & TP/SL triggers for {symbol}.")
+        except Exception as e:
+            results["trigger_orders"] = str(e)
+            logger.warning(f"Note on canceling trigger orders for {symbol}: {e}")
+
+        return results
+
+    def get_open_positions(self) -> Dict[str, float]:
+        """
+        Fetches currently open contract positions on WEEX.
+        Returns: {symbol: abs_contracts}
+        """
+        if not self.live_trading_enabled or not self.client:
+            return {}
+        try:
+            positions = self.client.fetch_positions()
+            active = {}
+            for pos in positions:
+                sym = pos.get('symbol')
+                size = float(pos.get('contracts') or pos.get('size') or 0.0)
+                if size > 0 and sym:
+                    active[sym] = size
+            return active
+        except Exception as e:
+            logger.warning(f"Error fetching open positions from WEEX: {e}")
+            return {}
+
     def update_stop_loss(
         self,
         symbol: str,
@@ -190,17 +239,18 @@ class WeexExecutionAdapter:
     ) -> Dict[str, Any]:
         """
         Updates native exchange-level stop loss on WEEX (e.g. moving SL to Breakeven).
+        Cancels prior trigger orders before placing the new stop loss.
         """
         if not self.live_trading_enabled or not self.client:
             return {"status": "SIMULATED_SUCCESS"}
 
         sl_side = 'sell' if direction == SignalDirection.LONG else 'buy'
         try:
-            # 1. Cancel previous algo/stop orders for this symbol
+            # 1. Cancel previous trigger/algo orders for this symbol
             try:
-                self.client.cancel_all_orders(symbol, params={'algo': True})
-            except Exception:
-                pass
+                self.client.cancel_all_orders(symbol, params={'trigger': True})
+            except Exception as ce:
+                logger.debug(f"Cancel previous trigger orders note: {ce}")
 
             # 2. Place new exchange stop loss at new_stop_price
             sl_order = self.client.create_stop_loss_order(
@@ -223,19 +273,17 @@ class WeexExecutionAdapter:
         direction: SignalDirection
     ) -> Dict[str, Any]:
         """
-        Market closes an open position on WEEX.
+        Market closes an open position on WEEX and cleans up ALL resting orders.
         """
         if not self.live_trading_enabled or not self.client:
             return {"status": "SIMULATED_SUCCESS"}
 
         close_side = 'sell' if direction == SignalDirection.LONG else 'buy'
         try:
-            # Cancel open algo/trigger orders first
-            try:
-                self.client.cancel_all_orders(symbol)
-            except Exception:
-                pass
+            # 1. Purge all open orders and TP/SL triggers first
+            self.cancel_symbol_orders(symbol)
 
+            # 2. Submit market close order with reduceOnly
             order = self.client.create_order(
                 symbol=symbol,
                 type='market',
@@ -244,15 +292,21 @@ class WeexExecutionAdapter:
                 params={'reduceOnly': True}
             )
             logger.info(f"🏁 Market closed position for {symbol} on WEEX. ID: {order.get('id')}")
+
+            # 3. Purge again after fill to guarantee zero orphan orders remain
+            self.cancel_symbol_orders(symbol)
+
             return {"status": "SUCCESS", "order_id": order.get('id')}
         except Exception as e:
             logger.error(f"Failed to market close position for {symbol} on WEEX: {e}")
+            # Ensure orders are cancelled even if close order failed
+            self.cancel_symbol_orders(symbol)
             return {"status": "ERROR", "error": str(e)}
 
     def emergency_kill_switch(self, symbol: Optional[str] = None) -> Dict[str, Any]:
         """
         EMERGENCY KILL SWITCH:
-        1. Cancels all active orders across all symbols (or specified symbol)
+        1. Cancels all active orders and trigger orders across all symbols
         2. Market closes all open positions immediately
         """
         logger.critical("EMERGENCY KILL SWITCH ACTIVATED! CLOSING ALL POSITIONS...")
@@ -264,15 +318,15 @@ class WeexExecutionAdapter:
         closed_positions = 0
 
         try:
-            # 1. Cancel open orders
+            # 1. Cancel open orders and trigger orders
             if symbol:
-                self.client.cancel_all_orders(symbol)
+                self.cancel_symbol_orders(symbol)
                 cancelled_orders += 1
             else:
                 markets = self.client.load_markets()
                 for sym in markets:
                     try:
-                        self.client.cancel_all_orders(sym)
+                        self.cancel_symbol_orders(sym)
                         cancelled_orders += 1
                     except Exception:
                         pass

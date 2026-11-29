@@ -159,6 +159,15 @@ class LiveTradingBot:
         )
         await self.telegram.send_message(msg)
 
+        # Purge any orphan/ghost orders on startup across monitored markets
+        if self.weex_exec.check_authorization():
+            logger.info("Purging any orphan orders across monitored universe on startup...")
+            for sym in self.symbols:
+                try:
+                    await asyncio.to_thread(self.weex_exec.cancel_symbol_orders, sym)
+                except Exception as ce:
+                    logger.debug(f"Startup purge for {sym}: {ce}")
+
     async def calculate_htf_trend(self, symbol: str) -> str:
         """Calculates 1H EMA20 vs EMA50 trend direction with zero look-ahead bias."""
         try:
@@ -320,7 +329,26 @@ class LiveTradingBot:
 
         symbols_to_remove = []
 
+        # 1. Exchange Sync: Check if WEEX already filled an exit (TP or SL)
+        if self.weex_exec.check_authorization() and self.active_positions:
+            try:
+                open_exch = await asyncio.to_thread(self.weex_exec.get_open_positions)
+                for sym, pos in list(self.active_positions.items()):
+                    if sym not in open_exch:
+                        logger.info(f"🏁 Exchange position for {sym} was closed on WEEX. Purging resting orders...")
+                        symbols_to_remove.append(sym)
+                        await asyncio.to_thread(self.weex_exec.cancel_symbol_orders, sym)
+                        await self.telegram.send_message(
+                            f"🏁 <b>EXCHANGE POSITION CLOSED</b>\n"
+                            f"• Asset: <code>{sym}</code> {pos.direction.value}\n"
+                            f"• Position exited on WEEX. All resting orders & triggers purged. 🧹"
+                        )
+            except Exception as e:
+                logger.debug(f"Position sync check note: {e}")
+
         for symbol, pos in self.active_positions.items():
+            if symbol in symbols_to_remove:
+                continue
             try:
                 # Fetch current ticker price
                 ticker = await asyncio.to_thread(self.weex_data.fetch_ticker, symbol)
@@ -433,6 +461,8 @@ class LiveTradingBot:
         for s in symbols_to_remove:
             if s in self.active_positions:
                 del self.active_positions[s]
+                # Purge all resting standard and trigger orders on WEEX
+                await asyncio.to_thread(self.weex_exec.cancel_symbol_orders, s)
 
     async def run(self):
         """Continuous 24/7 trading event loop."""
