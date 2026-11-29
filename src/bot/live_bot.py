@@ -481,8 +481,14 @@ class LiveTradingBot:
                 await self.monitor_positions()
 
                 # 2. Scan universe for new qualified setups
-                tasks = [self.scan_symbol(sym) for sym in self.symbols]
-                await asyncio.gather(*tasks, return_exceptions=True)
+                # Scan sequentially to strictly enforce MAX_CONCURRENT_POSITIONS cap
+                for sym in self.symbols:
+                    if len(self.active_positions) >= self.risk_governor.max_open_positions:
+                        break
+                    try:
+                        await self.scan_symbol(sym)
+                    except Exception as se:
+                        logger.error(f"Error scanning {sym}: {se}")
 
                 elapsed = time.time() - start_t
                 sleep_t = max(1.0, self.poll_interval - elapsed)
