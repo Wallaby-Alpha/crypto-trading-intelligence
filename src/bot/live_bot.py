@@ -1,4 +1,4 @@
-"""
+﻿"""
 Live WEEX Autonomous Trading Bot Controller.
 Operates 24/7 on DigitalOcean Droplet:
 1. Monitored Universe: Top liquid perpetual futures (BTC, ETH, SOL, SUI, DOGE, AVAX, LINK, NEAR, ADA, XRP).
@@ -138,23 +138,23 @@ class LiveTradingBot:
             bal = await asyncio.to_thread(self.weex_exec.get_futures_balance)
             if bal.get("status") == "SUCCESS":
                 u_free = bal.get("usdt_free", 0.0)
-                balance_extra = f"\n• <b>Futures Balance:</b> <code>${u_free:,.2f} USDT</code>"
+                balance_extra = f"\nâ€¢ <b>Futures Balance:</b> <code>${u_free:,.2f} USDT</code>"
                 if u_free < self.risk_governor.trade_margin_usd:
-                    balance_extra += f"\n⚠️ <i>NOTE: Contract balance is low. Ensure USDT is transferred from Spot to USDT-M Futures.</i>"
+                    balance_extra += f"\nâš ï¸ <i>NOTE: Contract balance is low. Ensure USDT is transferred from Spot to USDT-M Futures.</i>"
             elif bal.get("status") == "ERROR":
-                balance_extra = f"\n⚠️ <b>Balance API Error:</b> <code>{bal.get('error')}</code>"
+                balance_extra = f"\nâš ï¸ <b>Balance API Error:</b> <code>{bal.get('error')}</code>"
 
         # Telegram startup greeting
         mode_str = "LIVE REAL-MONEY" if self.weex_exec.check_authorization() else "PAPER / DRY-RUN"
         bias_str = "STRICT (Trade ONLY with 1H Trend)" if self.strict_htf_bias else "FLEXIBLE"
         msg = (
-            f"🤖 <b>WEEX BOT ONLINE</b>\n"
-            f"• <b>Mode:</b> <code>{mode_str}</code>\n"
-            f"• <b>Bias Filter:</b> <code>{bias_str}</code>\n"
-            f"• <b>Margin/Trade:</b> <code>${self.risk_governor.trade_margin_usd:,.2f}</code>\n"
-            f"• <b>Max Positions:</b> <code>{self.risk_governor.max_open_positions}</code>\n"
-            f"• <b>Leverage:</b> <code>{self.risk_governor.default_leverage}x</code>\n"
-            f"• <b>Monitored:</b> {len(self.symbols)} liquid markets"
+            f"ðŸ¤– <b>WEEX BOT ONLINE</b>\n"
+            f"â€¢ <b>Mode:</b> <code>{mode_str}</code>\n"
+            f"â€¢ <b>Bias Filter:</b> <code>{bias_str}</code>\n"
+            f"â€¢ <b>Margin/Trade:</b> <code>${self.risk_governor.trade_margin_usd:,.2f}</code>\n"
+            f"â€¢ <b>Max Positions:</b> <code>{self.risk_governor.max_open_positions}</code>\n"
+            f"â€¢ <b>Leverage:</b> <code>{self.risk_governor.default_leverage}x</code>\n"
+            f"â€¢ <b>Monitored:</b> {len(self.symbols)} liquid markets"
             f"{balance_extra}"
         )
         await self.telegram.send_message(msg)
@@ -253,13 +253,13 @@ class LiveTradingBot:
             if self.strict_htf_bias:
                 if best_signal.direction == SignalDirection.LONG and htf_trend != "BULLISH":
                     logger.info(
-                        f"🚫 [BIAS BLOCKED] Discarded LONG setup for {symbol}: "
+                        f"ðŸš« [BIAS BLOCKED] Discarded LONG setup for {symbol}: "
                         f"1H HTF trend is {htf_trend} (STRICT mode requires BULLISH)."
                     )
                     return
                 if best_signal.direction == SignalDirection.SHORT and htf_trend != "BEARISH":
                     logger.info(
-                        f"🚫 [BIAS BLOCKED] Discarded SHORT setup for {symbol}: "
+                        f"ðŸš« [BIAS BLOCKED] Discarded SHORT setup for {symbol}: "
                         f"1H HTF trend is {htf_trend} (STRICT mode requires BEARISH)."
                     )
                     return
@@ -275,7 +275,7 @@ class LiveTradingBot:
             best_signal.position_size_usd = notional
 
             logger.info(
-                f"🎯 [QUALIFIED SETUP] {best_signal.direction.value} {symbol} | "
+                f"ðŸŽ¯ [QUALIFIED SETUP] {best_signal.direction.value} {symbol} | "
                 f"Strategy: {best_signal.strategy_name} | Score: {best_signal.score.total_score:.1f} | "
                 f"Size: {contracts} contracts (${notional:,.2f})"
             )
@@ -288,16 +288,27 @@ class LiveTradingBot:
 
             if res.get("status") == "FAILED":
                 err_msg = res.get("error", "Unknown exchange error")
-                logger.error(f"❌ LIVE EXECUTION FAILED on WEEX for {symbol}: {err_msg}")
+                logger.error(f"âŒ LIVE EXECUTION FAILED on WEEX for {symbol}: {err_msg}")
                 try:
                     await self.telegram.send_message(
-                        f"⚠️ <b>WEEX LIVE ORDER REJECTED!</b>\n"
-                        f"• <b>Market:</b> <code>{symbol}</code>\n"
-                        f"• <b>Error:</b> <code>{err_msg}</code>\n\n"
+                        f"âš ï¸ <b>WEEX LIVE ORDER REJECTED!</b>\n"
+                        f"â€¢ <b>Market:</b> <code>{symbol}</code>\n"
+                        f"â€¢ <b>Error:</b> <code>{err_msg}</code>\n\n"
                         f"<i>Check futures account balance or API key permissions.</i>"
                     )
                 except Exception as te:
                     logger.warning(f"Failed to send failure alert: {te}")
+                return  # Never register/announce a position that is not safely protected
+
+            # Re-anchor signal levels to the actual fill so state & Telegram match the exchange
+            fill_px = res.get("filled_price")
+            if fill_px and res.get("status") == "EXECUTED":
+                delta = fill_px - best_signal.proposed_entry
+                best_signal.proposed_entry = fill_px
+                best_signal.stop_loss = res.get("stop_loss", best_signal.stop_loss + delta)
+                best_signal.tp1 = best_signal.tp1 + delta if best_signal.tp1 else best_signal.tp1
+                best_signal.tp2 = best_signal.tp2 + delta if best_signal.tp2 else best_signal.tp2
+                best_signal.tp3 = res.get("tp3", best_signal.tp3 + delta if best_signal.tp3 else best_signal.tp3)
 
             # Register Active Position
             self.active_positions[symbol] = ActiveLivePosition(
@@ -342,13 +353,13 @@ class LiveTradingBot:
                         if not is_on_exchange:
                             pos_age = now - getattr(pos, 'entry_time', 0.0)
                             if pos_age > 30.0:
-                                logger.info(f"🏁 Exchange position for {sym} was closed on WEEX (age {pos_age:.1f}s). Purging resting orders...")
+                                logger.info(f"ðŸ Exchange position for {sym} was closed on WEEX (age {pos_age:.1f}s). Purging resting orders...")
                                 symbols_to_remove.append(sym)
                                 await asyncio.to_thread(self.weex_exec.cancel_symbol_orders, sym)
                                 await self.telegram.send_message(
-                                    f"🏁 <b>EXCHANGE POSITION CLOSED</b>\n"
-                                    f"• Asset: <code>{sym}</code> {pos.direction.value}\n"
-                                    f"• Position exited on WEEX. All resting orders & triggers purged. 🧹"
+                                    f"ðŸ <b>EXCHANGE POSITION CLOSED</b>\n"
+                                    f"â€¢ Asset: <code>{sym}</code> {pos.direction.value}\n"
+                                    f"â€¢ Position exited on WEEX. All resting orders & triggers purged. ðŸ§¹"
                                 )
             except Exception as e:
                 logger.debug(f"Position sync check note: {e}")
@@ -371,16 +382,16 @@ class LiveTradingBot:
                     # 1. Stop Loss Hit
                     if curr_p <= pos.stop_loss:
                         pnl = (pos.stop_loss - pos.entry_price) * pos.contracts
-                        logger.warning(f"🛑 [STOP LOSS HIT] {symbol} Long at ${curr_p:,.4f} | PnL: ${pnl:,.2f}")
+                        logger.warning(f"ðŸ›‘ [STOP LOSS HIT] {symbol} Long at ${curr_p:,.4f} | PnL: ${pnl:,.2f}")
                         # Market close on exchange to guarantee flat position
                         await asyncio.to_thread(self.weex_exec.close_position, symbol, pos.contracts, pos.direction)
                         self.risk_governor.record_trade_result(pnl)
                         symbols_to_remove.append(symbol)
                         await self.telegram.send_message(
-                            f"🛑 <b>STOP LOSS TRIGGERED</b>\n"
-                            f"• Asset: <code>{symbol}</code> LONG\n"
-                            f"• Exit: <code>${curr_p:,.4f}</code>\n"
-                            f"• Realized PnL: <b>${pnl:,.2f}</b>"
+                            f"ðŸ›‘ <b>STOP LOSS TRIGGERED</b>\n"
+                            f"â€¢ Asset: <code>{symbol}</code> LONG\n"
+                            f"â€¢ Exit: <code>${curr_p:,.4f}</code>\n"
+                            f"â€¢ Realized PnL: <b>${pnl:,.2f}</b>"
                         )
                         continue
 
@@ -388,29 +399,29 @@ class LiveTradingBot:
                     if not pos.tp1_hit and curr_p >= pos.tp1:
                         pos.tp1_hit = True
                         pos.stop_loss = pos.entry_price  # Breakeven
-                        logger.info(f"💰 [TP1 HIT] {symbol} reached ${pos.tp1:,.4f}. Stop loss moved to Breakeven: ${pos.stop_loss:,.4f}")
+                        logger.info(f"ðŸ’° [TP1 HIT] {symbol} reached ${pos.tp1:,.4f}. Stop loss moved to Breakeven: ${pos.stop_loss:,.4f}")
                         # Update stop loss on WEEX exchange to Breakeven
-                        await asyncio.to_thread(self.weex_exec.update_stop_loss, symbol, pos.contracts, pos.direction, pos.stop_loss)
+                        await asyncio.to_thread(self.weex_exec.update_stop_loss, symbol, pos.contracts, pos.direction, pos.stop_loss, pos.tp3)
                         await self.telegram.send_message(
-                            f"💰 <b>TAKE PROFIT 1 (1.0R) HIT!</b>\n"
-                            f"• Asset: <code>{symbol}</code> LONG\n"
-                            f"• Target Reached: <code>${pos.tp1:,.4f}</code>\n"
-                            f"• <b>Action:</b> Stop Loss moved to BREAKEVEN (<code>${pos.entry_price:,.4f}</code>) on exchange. Trade is now risk-free! 🛡️"
+                            f"ðŸ’° <b>TAKE PROFIT 1 (1.0R) HIT!</b>\n"
+                            f"â€¢ Asset: <code>{symbol}</code> LONG\n"
+                            f"â€¢ Target Reached: <code>${pos.tp1:,.4f}</code>\n"
+                            f"â€¢ <b>Action:</b> Stop Loss moved to BREAKEVEN (<code>${pos.entry_price:,.4f}</code>) on exchange. Trade is now risk-free! ðŸ›¡ï¸"
                         )
 
                     # 3. TP3 Full Exit Hit
                     if curr_p >= pos.tp3:
                         pnl = (pos.tp3 - pos.entry_price) * pos.contracts
-                        logger.info(f"🏆 [TP3 FULL HIT] {symbol} Long reached final target ${pos.tp3:,.4f} | PnL: ${pnl:,.2f}")
+                        logger.info(f"ðŸ† [TP3 FULL HIT] {symbol} Long reached final target ${pos.tp3:,.4f} | PnL: ${pnl:,.2f}")
                         # Market close on exchange to guarantee flat position
                         await asyncio.to_thread(self.weex_exec.close_position, symbol, pos.contracts, pos.direction)
                         self.risk_governor.record_trade_result(pnl)
                         symbols_to_remove.append(symbol)
                         await self.telegram.send_message(
-                            f"🏆 <b>TP3 FINAL RUNNER EXECUTED!</b>\n"
-                            f"• Asset: <code>{symbol}</code> LONG\n"
-                            f"• Exit: <code>${curr_p:,.4f}</code>\n"
-                            f"• Realized PnL: <b>+${pnl:,.2f}</b> 🎉"
+                            f"ðŸ† <b>TP3 FINAL RUNNER EXECUTED!</b>\n"
+                            f"â€¢ Asset: <code>{symbol}</code> LONG\n"
+                            f"â€¢ Exit: <code>${curr_p:,.4f}</code>\n"
+                            f"â€¢ Realized PnL: <b>+${pnl:,.2f}</b> ðŸŽ‰"
                         )
                         continue
 
@@ -419,16 +430,16 @@ class LiveTradingBot:
                     # 1. Stop Loss Hit
                     if curr_p >= pos.stop_loss:
                         pnl = (pos.entry_price - pos.stop_loss) * pos.contracts
-                        logger.warning(f"🛑 [STOP LOSS HIT] {symbol} Short at ${curr_p:,.4f} | PnL: ${pnl:,.2f}")
+                        logger.warning(f"ðŸ›‘ [STOP LOSS HIT] {symbol} Short at ${curr_p:,.4f} | PnL: ${pnl:,.2f}")
                         # Market close on exchange to guarantee flat position
                         await asyncio.to_thread(self.weex_exec.close_position, symbol, pos.contracts, pos.direction)
                         self.risk_governor.record_trade_result(pnl)
                         symbols_to_remove.append(symbol)
                         await self.telegram.send_message(
-                            f"🛑 <b>STOP LOSS TRIGGERED</b>\n"
-                            f"• Asset: <code>{symbol}</code> SHORT\n"
-                            f"• Exit: <code>${curr_p:,.4f}</code>\n"
-                            f"• Realized PnL: <b>${pnl:,.2f}</b>"
+                            f"ðŸ›‘ <b>STOP LOSS TRIGGERED</b>\n"
+                            f"â€¢ Asset: <code>{symbol}</code> SHORT\n"
+                            f"â€¢ Exit: <code>${curr_p:,.4f}</code>\n"
+                            f"â€¢ Realized PnL: <b>${pnl:,.2f}</b>"
                         )
                         continue
 
@@ -436,29 +447,29 @@ class LiveTradingBot:
                     if not pos.tp1_hit and curr_p <= pos.tp1:
                         pos.tp1_hit = True
                         pos.stop_loss = pos.entry_price  # Breakeven
-                        logger.info(f"💰 [TP1 HIT] {symbol} reached ${pos.tp1:,.4f}. Stop loss moved to Breakeven: ${pos.stop_loss:,.4f}")
+                        logger.info(f"ðŸ’° [TP1 HIT] {symbol} reached ${pos.tp1:,.4f}. Stop loss moved to Breakeven: ${pos.stop_loss:,.4f}")
                         # Update stop loss on WEEX exchange to Breakeven
-                        await asyncio.to_thread(self.weex_exec.update_stop_loss, symbol, pos.contracts, pos.direction, pos.stop_loss)
+                        await asyncio.to_thread(self.weex_exec.update_stop_loss, symbol, pos.contracts, pos.direction, pos.stop_loss, pos.tp3)
                         await self.telegram.send_message(
-                            f"💰 <b>TAKE PROFIT 1 (1.0R) HIT!</b>\n"
-                            f"• Asset: <code>{symbol}</code> SHORT\n"
-                            f"• Target Reached: <code>${pos.tp1:,.4f}</code>\n"
-                            f"• <b>Action:</b> Stop Loss moved to BREAKEVEN (<code>${pos.entry_price:,.4f}</code>) on exchange. Trade is now risk-free! 🛡️"
+                            f"ðŸ’° <b>TAKE PROFIT 1 (1.0R) HIT!</b>\n"
+                            f"â€¢ Asset: <code>{symbol}</code> SHORT\n"
+                            f"â€¢ Target Reached: <code>${pos.tp1:,.4f}</code>\n"
+                            f"â€¢ <b>Action:</b> Stop Loss moved to BREAKEVEN (<code>${pos.entry_price:,.4f}</code>) on exchange. Trade is now risk-free! ðŸ›¡ï¸"
                         )
 
                     # 3. TP3 Full Exit Hit
                     if curr_p <= pos.tp3:
                         pnl = (pos.entry_price - pos.tp3) * pos.contracts
-                        logger.info(f"🏆 [TP3 FULL HIT] {symbol} Short reached final target ${pos.tp3:,.4f} | PnL: ${pnl:,.2f}")
+                        logger.info(f"ðŸ† [TP3 FULL HIT] {symbol} Short reached final target ${pos.tp3:,.4f} | PnL: ${pnl:,.2f}")
                         # Market close on exchange to guarantee flat position
                         await asyncio.to_thread(self.weex_exec.close_position, symbol, pos.contracts, pos.direction)
                         self.risk_governor.record_trade_result(pnl)
                         symbols_to_remove.append(symbol)
                         await self.telegram.send_message(
-                            f"🏆 <b>TP3 FINAL RUNNER EXECUTED!</b>\n"
-                            f"• Asset: <code>{symbol}</code> SHORT\n"
-                            f"• Exit: <code>${curr_p:,.4f}</code>\n"
-                            f"• Realized PnL: <b>+${pnl:,.2f}</b> 🎉"
+                            f"ðŸ† <b>TP3 FINAL RUNNER EXECUTED!</b>\n"
+                            f"â€¢ Asset: <code>{symbol}</code> SHORT\n"
+                            f"â€¢ Exit: <code>${curr_p:,.4f}</code>\n"
+                            f"â€¢ Realized PnL: <b>+${pnl:,.2f}</b> ðŸŽ‰"
                         )
                         continue
 

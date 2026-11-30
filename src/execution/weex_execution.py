@@ -9,6 +9,7 @@ STRICT RISK CONTROL & SAFETY PROTOCOLS:
 6. Emergency Kill Switch: cancels all open orders and market-closes positions immediately.
 """
 import os
+import time
 import logging
 from typing import Optional, Dict, Any, List
 import ccxt
@@ -122,50 +123,41 @@ class WeexExecutionAdapter:
             order_id = entry_order.get('id')
             logger.info(f"✅ Market entry filled for {contracts} {symbol} at ${filled_price:,.4f} (ID: {order_id})")
 
-            # 3. Native Stop Loss & Take Profit (Algo Orders with reduceOnly: True)
-            sl_order_id = None
-            tp_order_id = None
+            # 3. Re-anchor SL/TP to the ACTUAL fill price (preserves the signal's
+            #    risk distances). Prevents stops landing on the wrong side of price
+            #    after slippage, which the exchange rejects as "would trigger immediately".
+            delta = filled_price - signal.proposed_entry
+            sl_price = signal.stop_loss + delta
+            tp_price = tp_target + delta
+            tp1_price = (signal.tp1 + delta) if signal.tp1 else None
+            tp3_price = (signal.tp3 + delta) if signal.tp3 else tp_price
 
-            # Standalone Native Stop Loss (Algo Order)
-            for attempt in range(2):
-                try:
-                    sl_order = self.client.create_stop_loss_order(
-                        symbol=symbol,
-                        type='market',
-                        side=sl_side,
-                        amount=contracts,
-                        stopLossPrice=signal.stop_loss,
-                        params={'reduceOnly': True}
-                    )
-                    sl_order_id = sl_order.get('id')
-                    logger.info(f"✅ Native Exchange Stop Loss active at ${signal.stop_loss:,.4f} (ID: {sl_order_id})")
-                    break
-                except Exception as e:
-                    logger.warning(f"Native SL placement attempt {attempt + 1} failed for {symbol}: {e}")
-                    time.sleep(0.3)
-
-            # Standalone Native Take Profit (Algo Order)
-            for attempt in range(2):
-                try:
-                    tp_order = self.client.create_take_profit_order(
-                        symbol=symbol,
-                        type='market',
-                        side=sl_side,
-                        amount=contracts,
-                        takeProfitPrice=tp_target,
-                        params={'reduceOnly': True}
-                    )
-                    tp_order_id = tp_order.get('id')
-                    logger.info(f"✅ Native Exchange Take Profit active at ${tp_target:,.4f} (ID: {tp_order_id})")
-                    break
-                except Exception as e:
-                    logger.warning(f"Native TP placement attempt {attempt + 1} failed for {symbol}: {e}")
-                    time.sleep(0.3)
+            # 4. Native Stop Loss (mandatory) and Take Profit
+            sl_order_id, sl_err = self._place_trigger_order('SL', symbol, sl_side, contracts, sl_price)
+            tp_order_id, tp_err = self._place_trigger_order('TP', symbol, sl_side, contracts, tp_price)
 
             if not sl_order_id:
-                logger.error(f"⚠️ CRITICAL: Position opened for {symbol} but Native Stop Loss failed to register on exchange!")
+                # FAIL-SAFE: never leave a naked position. Flatten immediately.
+                logger.critical(
+                    f"🚨 Native Stop Loss FAILED for {symbol} ({sl_err}). "
+                    f"Flattening position to avoid naked exposure."
+                )
+                close_side = sl_side
+                try:
+                    self.client.create_order(
+                        symbol=symbol, type='market', side=close_side,
+                        amount=contracts, params={'reduceOnly': True}
+                    )
+                except Exception as ce:
+                    logger.critical(f"🚨 Emergency flatten ALSO failed for {symbol}: {ce}")
+                self.cancel_symbol_orders(symbol)
+                return {
+                    "status": "FAILED",
+                    "error": f"Native stop loss could not be placed; position flattened. Detail: {sl_err}"
+                }
+
             if not tp_order_id:
-                logger.warning(f"⚠️ Note: Position opened for {symbol} but Native Take Profit failed to register on exchange.")
+                logger.warning(f"⚠️ Position {symbol} has native SL but Take Profit failed: {tp_err}")
 
             return {
                 "status": "EXECUTED",
@@ -173,12 +165,47 @@ class WeexExecutionAdapter:
                 "order_id": order_id,
                 "filled_price": filled_price,
                 "sl_order_id": sl_order_id,
-                "tp_order_id": tp_order_id
+                "tp_order_id": tp_order_id,
+                "stop_loss": sl_price,
+                "tp1": tp1_price,
+                "tp3": tp3_price,
+                "take_profit": tp_price,
             }
 
         except Exception as e:
             logger.error(f"Error executing live order on WEEX for {symbol}: {e}", exc_info=True)
             return {"status": "FAILED", "error": str(e)}
+
+    def _place_trigger_order(self, kind: str, symbol: str, side: str, contracts: float, price: float):
+        """
+        Places a reduce-only native algo order ('SL' or 'TP').
+        Returns (order_id, last_error). order_id is None on failure.
+        Retries 3 times, alternating trigger price type (last/mark).
+        """
+        last_err = None
+        for attempt in range(3):
+            params = {'reduceOnly': True}
+            if attempt == 1:
+                params['triggerPriceType'] = 'mark'
+            try:
+                if kind == 'SL':
+                    order = self.client.create_stop_loss_order(
+                        symbol=symbol, type='market', side=side, amount=contracts,
+                        stopLossPrice=price, params=params
+                    )
+                else:
+                    order = self.client.create_take_profit_order(
+                        symbol=symbol, type='market', side=side, amount=contracts,
+                        takeProfitPrice=price, params=params
+                    )
+                oid = order.get('id') or (order.get('info') or {}).get('orderId') or "OK"
+                logger.info(f"✅ Native Exchange {kind} active for {symbol} at ${price:,.6f} (ID: {oid})")
+                return oid, None
+            except Exception as e:
+                last_err = f"{type(e).__name__}: {e}"
+                logger.warning(f"Native {kind} attempt {attempt + 1}/3 failed for {symbol} @ {price}: {last_err}")
+                time.sleep(0.4)
+        return None, last_err
 
     def cancel_symbol_orders(self, symbol: str) -> Dict[str, Any]:
         """
@@ -242,7 +269,8 @@ class WeexExecutionAdapter:
         symbol: str,
         contracts: float,
         direction: SignalDirection,
-        new_stop_price: float
+        new_stop_price: float,
+        take_profit_price: Optional[float] = None
     ) -> Dict[str, Any]:
         """
         Updates native exchange-level stop loss on WEEX (e.g. moving SL to Breakeven).
@@ -259,17 +287,17 @@ class WeexExecutionAdapter:
             except Exception as ce:
                 logger.debug(f"Cancel previous trigger orders note: {ce}")
 
-            # 2. Place new exchange stop loss at new_stop_price with reduceOnly: True
-            sl_order = self.client.create_stop_loss_order(
-                symbol=symbol,
-                type='market',
-                side=sl_side,
-                amount=contracts,
-                stopLossPrice=new_stop_price,
-                params={'reduceOnly': True}
-            )
-            logger.info(f"🛡️ Trailed native exchange stop loss for {symbol} to ${new_stop_price:,.4f} (ID: {sl_order.get('id')})")
-            return {"status": "SUCCESS", "sl_order_id": sl_order.get('id')}
+            # 2. Place new exchange stop loss (reduceOnly) ...
+            sl_id, sl_err = self._place_trigger_order('SL', symbol, sl_side, contracts, new_stop_price)
+            # 3. ...and RE-PLACE the take profit (cancel-all above removed it)
+            tp_id = None
+            if take_profit_price:
+                tp_id, _ = self._place_trigger_order('TP', symbol, sl_side, contracts, take_profit_price)
+            if not sl_id:
+                logger.error(f"Failed to update native stop loss for {symbol} to ${new_stop_price}: {sl_err}")
+                return {"status": "ERROR", "error": sl_err}
+            logger.info(f"🛡️ Trailed native stop loss for {symbol} to ${new_stop_price:,.4f}")
+            return {"status": "SUCCESS", "sl_order_id": sl_id, "tp_order_id": tp_id}
         except Exception as e:
             logger.error(f"Failed to update native stop loss for {symbol} to ${new_stop_price}: {e}")
             return {"status": "ERROR", "error": str(e)}

@@ -145,3 +145,33 @@ def test_weex_open_positions_normalization():
     assert open_pos["ETHUSDT"] == 1.5
 
 
+
+
+def test_weex_execute_signal_places_sl_tp_and_flattens_on_sl_failure(monkeypatch):
+    from unittest.mock import MagicMock
+    from src.execution.weex_execution import WeexExecutionAdapter
+    import src.execution.weex_execution as mod
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    monkeypatch.setenv("ENABLE_LIVE_TRADING", "true")
+    ad = WeexExecutionAdapter(api_key="k", secret="s", passphrase="p")
+    ad.client = MagicMock()
+    ad.client.create_order.return_value = {"id": "1", "average": 101.0}
+    ad.client.create_stop_loss_order.return_value = {"id": "sl"}
+    ad.client.create_take_profit_order.return_value = {"id": "tp"}
+    sig = MagicMock()
+    sig.symbol = "BTC/USDT:USDT"; sig.contracts = 1; sig.id = "x"
+    sig.direction = mod.SignalDirection.LONG
+    sig.proposed_entry = 100.0; sig.stop_loss = 99.0
+    sig.tp1 = 101.0; sig.tp2 = 102.0; sig.tp3 = 103.0
+    res = ad.execute_signal(sig)
+    assert res["status"] == "EXECUTED"
+    assert res["stop_loss"] == 100.0 and res["tp3"] == 104.0  # re-anchored to fill 101
+    assert res["sl_order_id"] == "sl" and res["tp_order_id"] == "tp"
+
+    # SL failure -> position flattened, reported FAILED
+    ad.client.create_order.reset_mock()
+    ad.client.create_order.return_value = {"id": "2", "average": 100.0}
+    ad.client.create_stop_loss_order.side_effect = Exception("rejected")
+    res = ad.execute_signal(sig)
+    assert res["status"] == "FAILED"
+    assert ad.client.create_order.call_count == 2  # entry + reduceOnly flatten
